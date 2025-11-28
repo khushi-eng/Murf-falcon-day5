@@ -1,0 +1,22 @@
+[
+  {
+    "question": "What is Razorpay?",
+    "answer": "Razorpay is a payment gateway solution that enables businesses in India to accept payments through methods such as UPI, cards, wallets, netbanking, and EMI."
+  },
+  {
+    "question": "Do you offer subscription billing?",
+    "answer": "Yes, Razorpay supports automatic recurring payments and subscription billing."
+  },
+  {
+    "question": "Is there a free plan?",
+    "answer": "There is no fixed free plan, but you only pay per successful transaction with a standard fee structure."
+  },
+  {
+    "question": "Who uses Razorpay?",
+    "answer": "Razorpay is used by startups, e-commerce businesses, SaaS companies, and enterprises who want to accept digital payments."
+  },
+  {
+    "question": "Do you support international payments?",
+    "answer": "Yes, Razorpay supports international payments depending on eligibility and compliance requirements."
+  }
+]

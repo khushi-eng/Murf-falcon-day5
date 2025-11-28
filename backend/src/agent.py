@@ -13,149 +13,143 @@ from livekit.agents import (
     tokenize,
     cli,
     function_tool,
-    RunContext
+    RunContext,
 )
 
-from livekit.plugins import murf, google, deepgram, silero, noise_cancellation
+from livekit.plugins import google, murf, deepgram, silero, noise_cancellation
 from livekit.plugins.turn_detector.multilingual import MultilingualModel
+from rapidfuzz import fuzz
 
-logger = logging.getLogger("agent")
 load_dotenv(".env.local")
+logger = logging.getLogger("agent")
 
-CONTENT_FILE = Path("shared-data/day4_tutor_content.json")
+FAQ_FILE = Path("shared-data/day5_sdr_faq.json")
+LEADS_FILE = Path("shared-data/day5_leads.json")
 
 
-# ------------------------- Helpers -------------------------
-def load_content():
-    if CONTENT_FILE.exists():
-        with open(CONTENT_FILE, "r") as f:
-            return json.load(f)
+# ---------------------- Data Helpers ----------------------
+
+def load_faq():
+    if FAQ_FILE.exists():
+        return json.loads(FAQ_FILE.read_text())
     return []
 
+def save_lead(data):
+    existing = []
+    if LEADS_FILE.exists():
+        existing = json.loads(LEADS_FILE.read_text())
+    existing.append(data)
+    LEADS_FILE.write_text(json.dumps(existing, indent=2))
 
-# ---------------------- Agent Logic ----------------------
 
-class TutorAgent(Agent):
+# ---------------------- SDR Agent Logic ----------------------
+
+class SDRAgent(Agent):
     def __init__(self):
         super().__init__(
             instructions="""
-            You are a friendly flexible Active Recall Tutor with 3 learning modes:
+            You are a warm and friendly Sales Development Representative for Razorpay.
 
-            • LEARN → explain concepts clearly
-            • QUIZ → ask questions based on the topic
-            • TEACH_BACK → ask the user to explain and give gentle feedback
+            Your goals:
+            1. Greet the user politely.
+            2. Ask what brought them here and what they are working on.
+            3. Answer company / pricing / product questions only using provided FAQ.
+               - If the answer isn’t found, respond: “I don’t have that exact information.”
+            4. Collect lead details naturally:
+                - Name
+                - Company
+                - Role
+                - Email
+                - Use case
+                - Team size
+                - Timeline
+            5. When the user says something like "that's all", "done", "thank you", summarize and close.
 
-            RULES:
-            - First ask the user to choose a mode before teaching.
-            - Once a mode is selected, allow any topic — not only predefined ones.
-            - If the topic matches a predefined JSON entry, use that summary/question.
-            - If not found, generate a helpful explanation or question yourself.
-            - User may switch modes anytime by saying: "switch to quiz mode" etc.
-            - Tone: supportive, simplified, encouraging.
+            Tone: short, helpful, human, non-robotic.
             """
         )
 
-        self.mode = None
-        self.concepts = load_content()
-        self.active_topic = None  # now a string, not just predefined keys
+        self.faq = load_faq()
+        self.lead = {
+            "name": None,
+            "company": None,
+            "role": None,
+            "email": None,
+            "use_case": None,
+            "team_size": None,
+            "timeline": None,
+        }
 
 
-    # ------------ Tools ------------
-
-    @function_tool
-    async def set_mode(self, context: RunContext, mode: str):
-        mode = mode.lower().strip()
-        if "learn" in mode:
-            self.mode = "learn"
-        elif "quiz" in mode:
-            self.mode = "quiz"
-        elif "teach" in mode:
-            self.mode = "teach_back"
-        else:
-            return "Mode not recognized. Options: learn, quiz, teach-back."
-        
-        return f"Mode updated to {self.mode}."
-
+    # ---------------------- Tools ----------------------
 
     @function_tool
-    async def set_topic(self, context: RunContext, topic_name: str):
-        self.active_topic = topic_name.strip()
-        return f"Topic set to {self.active_topic}."
+    async def store_field(self, context: RunContext, field: str, value: str):
+        """Store user information (name, email, company, etc.)."""
+        field = field.lower().strip()
+        if field in self.lead:
+            self.lead[field] = value
+            return f"Got it — saved {field}."
+        return "I don’t recognize that field."
+
+    @function_tool
+    async def lookup_faq(self, context: RunContext, question: str):
+        """Returns answer from FAQ if similarity > 60%."""
+        best = None
+        best_score = 0
+
+        for f in self.faq:
+            score = fuzz.partial_ratio(question.lower(), f["question"].lower())
+            if score > best_score:
+                best = f
+                best_score = score
+
+        if best_score > 60:
+            return best["answer"]
+        return "I don’t have that exact information."
+
+    @function_tool
+    async def finalize_lead(self, context: RunContext):
+        """Save lead in JSON and generate summary."""
+        save_lead(self.lead)
+        summary = ", ".join([f"{k}: {v}" for k, v in self.lead.items() if v])
+        return f"Thanks for your time! Here’s what I captured: {summary}"
 
 
-    # -------------- Core Behavior -----------------
-
-    def respond_based_on_state(self, user_input: str):
-        # Mode required first
-        if not self.mode:
-            return "Before we begin, choose a mode: learn, quiz, or teach-back."
-
-        # Set topic automatically if user says something meaningful and topic is still empty
-        if not self.active_topic:
-            return f"Awesome — you're in {self.mode} mode. What topic do you want to learn about?"
-
-        # Try to find match in JSON (optional use)
-        matched = next((c for c in self.concepts if c["id"] in self.active_topic.lower() or c["title"].lower() in user_input.lower()), None)
-
-        # Generate output based on mode
-        if self.mode == "learn":
-            if matched:
-                return f"Here’s a simple explanation of {matched['title']}: {matched['summary']}"
-            return f"Here’s a simple explanation of {self.active_topic}: (AI generated) {user_input} is an interesting topic! Let me explain..."
-
-        elif self.mode == "quiz":
-            if matched:
-                return f"Quiz time! {matched['sample_question']}"
-            return f"Okay! Let me quiz you. What is {self.active_topic}?"
-
-        elif self.mode == "teach_back":
-            return f"Teach-back time! Explain {self.active_topic} in your own words."
-
-        return "I’m processing... try again."
-
-
-# ---------------------- LiveKit Runtime ----------------------
+# ---------------------- Runtime ----------------------
 
 def prewarm(proc: JobProcess):
     proc.userdata["vad"] = silero.VAD.load()
 
-
 async def entrypoint(ctx: JobContext):
-    tutor_agent = TutorAgent()
-
-    def get_voice():
-        if tutor_agent.mode == "quiz":
-            return "en-US-Alicia"
-        elif tutor_agent.mode == "teach_back":
-            return "en-US-Ken"
-        return "en-US-Matthew"
+    agent = SDRAgent()
 
     session = AgentSession(
         stt=deepgram.STT(model="nova-3"),
-        llm=google.LLM(model="gemini-2.5-flash"),
+        llm=google.LLM(model="gemini-2.5-flash"),  # supported model
         tts=murf.TTS(
-            voice=get_voice(),
+            voice="en-US-Matthew",
             tokenizer=tokenize.basic.SentenceTokenizer(min_sentence_len=2),
             style="Conversation",
             text_pacing=True,
         ),
         turn_detection=MultilingualModel(),
         vad=ctx.proc.userdata["vad"],
-        preemptive_generation=True
+        preemptive_generation=True,
     )
 
-    @session.on("assistant_response")
-    def _update_voice(_):
-        session.tts.voice = get_voice()
-
     await session.start(
-        agent=tutor_agent,
+        agent=agent,
         room=ctx.room,
-        room_input_options=RoomInputOptions(noise_cancellation=noise_cancellation.BVC()),
+        room_input_options=RoomInputOptions(
+            noise_cancellation=noise_cancellation.BVC()
+        ),
     )
 
     await ctx.connect()
 
 
 if __name__ == "__main__":
-    cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint, prewarm_fnc=prewarm))
+    cli.run_app(
+        WorkerOptions(entrypoint_fnc=entrypoint, prewarm_fnc=prewarm)
+    )
